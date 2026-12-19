@@ -31,6 +31,17 @@ class ZZHomePageState extends State<ZZHomePage> with WidgetsBindingObserver {
   }
 
   @override
+  void didChangeLocales(List<Locale>? locales) {
+    super.didChangeLocales(locales);
+    ZZBootupController controller = Get.find();
+    Locale fixedLocale =
+        controller.locale ?? controller.fallbackLocale ?? const Locale('en', 'US');
+    if (Get.locale != fixedLocale) {
+      Get.updateLocale(fixedLocale);
+    }
+  }
+
+  @override
   Widget build(BuildContext context) {
     ZZBootupController controller = Get.find();
     return Obx(

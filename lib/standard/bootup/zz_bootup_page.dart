@@ -143,6 +143,9 @@ class ZZBootupPageState extends State<ZZBootupPage> {
         translations: controller.translations,
         locale: controller.locale,
         fallbackLocale: controller.fallbackLocale,
+        localeResolutionCallback: (deviceLocale, supportedLocales) {
+          return controller.locale ?? controller.fallbackLocale;
+        },
         theme: ThemeData(brightness: Brightness.light),
         themeMode: ThemeMode.light,
         navigatorKey: zzNavigatorKey,

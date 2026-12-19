@@ -280,6 +280,7 @@ class ZZBaseWaterfallState<T> extends State<ZZBaseWaterfallPage>
       physics: physics,
       reverse: controller.reverse,
       controller: controller.scrollController,
+      primary: controller.scrollController == null ? false : null,
     );
   }
 

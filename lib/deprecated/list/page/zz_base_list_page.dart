@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'package:flutter/cupertino.dart';
 import 'package:flutter/material.dart';
 import 'package:get/get.dart';
@@ -10,7 +11,7 @@ import 'package:zzkit_flutter/util/zz_event.dart';
 import 'package:zzkit_flutter/util/zz_api_provider.dart';
 import 'package:zzkit_flutter/util/zz_const.dart';
 import 'package:zzkit_flutter/util/zz_manager.dart';
-import 'package:pull_to_refresh/pull_to_refresh.dart';
+import 'package:pull_to_refresh/pull_to_refresh.dart' hide RefreshIndicator;
 
 typedef ZZApiRequestCallback<ZZAPIResponse> = Future<ZZAPIResponse> Function();
 
@@ -20,13 +21,17 @@ class ZZBaseListController extends GetxController {
   // 刷新加载类型
   ZZRefreshType refreshType = ZZRefreshType.smartrefresh;
 
-  // 刷新控制器
+  // 刷新控制器 (保留兼容性，但 smartrefresh 模式不再使用)
   final RefreshController _refreshController = RefreshController(
-    initialRefresh: true,
+    initialRefresh: false,
   );
   RefreshController get refreshController => _refreshController;
   bool? enablePulldown;
   bool? enablePullup;
+
+  // 原生刷新状态管理
+  Completer<void>? _refreshCompleter;
+  bool _isLoadingMore = false;
 
   // No Data
   RxBool nodata = false.obs;
@@ -206,7 +211,6 @@ class ZZBaseListController extends GetxController {
     required List? rows,
     int? currentPageSize,
   }) {
-    // int pageSize = currentPageSize ?? this.pageSize;
     response?.rows = rows;
     nodata.value = false;
     if (page.value == 1) {
@@ -220,6 +224,9 @@ class ZZBaseListController extends GetxController {
     ZZAPIError? error = response?.error;
     if (error != null) {
       ZZ.toast(error.errorMessage);
+      _refreshCompleter?.complete();
+      _refreshCompleter = null;
+      _isLoadingMore = false;
       refreshController.loadComplete();
       refreshController.refreshCompleted();
       status.value = ZZLoadMoreStatus.finishLoad;
@@ -244,13 +251,19 @@ class ZZBaseListController extends GetxController {
       if (rows == null || rows.isEmpty) {
         if (page.value == 1) {
           page.value = 1;
+          _refreshCompleter?.complete();
+          _refreshCompleter = null;
           refreshController.refreshCompleted();
         } else {
           page.value = page.value - 1;
           refreshController.loadNoData();
         }
+        _isLoadingMore = false;
         status.value = ZZLoadMoreStatus.noMoreData;
       } else {
+        _refreshCompleter?.complete();
+        _refreshCompleter = null;
+        _isLoadingMore = false;
         refreshController.loadComplete();
         refreshController.refreshCompleted();
         status.value = ZZLoadMoreStatus.finishLoad;
@@ -271,6 +284,7 @@ class ZZBaseListPage<T> extends StatefulWidget {
 class ZZBaseListState<T> extends State<ZZBaseListPage>
     with AutomaticKeepAliveClientMixin, SingleTickerProviderStateMixin {
   bool noMore = false;
+  ScrollController? _internalScrollController;
 
   @override
   bool get wantKeepAlive => true;
@@ -279,6 +293,7 @@ class ZZBaseListState<T> extends State<ZZBaseListPage>
   void dispose() {
     ZZBaseListController controller = widget.controller;
     controller.deInitialize();
+    _internalScrollController?.dispose();
     super.dispose();
   }
 
@@ -289,6 +304,11 @@ class ZZBaseListState<T> extends State<ZZBaseListPage>
 
     ZZBaseListController controller = widget.controller;
     controller.context = context;
+
+    if (controller.scrollController == null) {
+      _internalScrollController = ScrollController();
+      controller.scrollController = _internalScrollController;
+    }
 
     if (controller.reverse == true) {
       controller.headerIdleText = "";
@@ -378,7 +398,13 @@ class ZZBaseListState<T> extends State<ZZBaseListPage>
       });
     }
     debugPrint("ZZBaseListPage retrieve data 2 @time: ${DateTime.now()}");
-    // _retrieveData(false);
+
+    // 首次加载数据 (替代 RefreshController.initialRefresh)
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) {
+        _retrieveData(false);
+      }
+    });
   }
 
   @override
@@ -446,42 +472,64 @@ class ZZBaseListState<T> extends State<ZZBaseListPage>
   Widget _homeBody() {
     ZZBaseListController controller = widget.controller;
     if (controller.refreshType == ZZRefreshType.smartrefresh) {
-      return SmartRefresher(
-        controller: controller.refreshController,
-        enablePullUp: controller.enablePullup ?? true,
-        enablePullDown: controller.enablePulldown ?? true,
-        header: ClassicHeader(
-          idleIcon: null,
-          refreshingIcon: null,
-          completeIcon: null,
-          releaseIcon: null,
-          idleText: controller.headerIdleText,
-          releaseText: controller.headerReleaseText,
-          refreshingText: controller.headerRefreshingText,
-          completeText: controller.headerCompleteText,
-        ),
-        footer: ClassicFooter(
-          loadingText: controller.footerLoadingText,
-          noDataText: controller.footerNoDataText,
-          canLoadingText: controller.footerCanLoadingText,
-          idleText: "",
-          failedText: "",
-        ),
-        onRefresh: () async {
-          controller.refreshController.resetNoData();
-          debugPrint("ZZBaseListPage retrieve data 4 @time: ${DateTime.now()}");
-          _retrieveData(false);
-        },
-        onLoading: () async {
-          debugPrint("ZZBaseListPage retrieve data 5 @time: ${DateTime.now()}");
-          _retrieveData(true);
-        },
-        child: _customScrollView(),
-      );
+      return _nativeRefreshBody();
     } else if (controller.refreshType == ZZRefreshType.pulltorefresh) {
       return _listView();
     }
     return Container();
+  }
+
+  /// 使用 Flutter 原生组件实现下拉刷新 + 上拉加载
+  Widget _nativeRefreshBody() {
+    ZZBaseListController controller = widget.controller;
+    final bool enablePullDown = controller.enablePulldown ?? true;
+    final bool enablePullUp = controller.enablePullup ?? true;
+
+    Widget scrollView = _customScrollView();
+
+    if (enablePullUp) {
+      scrollView = NotificationListener<ScrollNotification>(
+        onNotification: (notification) {
+          if (notification is ScrollEndNotification ||
+              notification is ScrollUpdateNotification) {
+            final metrics = notification.metrics;
+            if (metrics.pixels >= metrics.maxScrollExtent - 100) {
+              _onLoadMore();
+            }
+          }
+          return false;
+        },
+        child: scrollView,
+      );
+    }
+
+    if (enablePullDown) {
+      return RefreshIndicator(
+        onRefresh: _onRefresh,
+        child: scrollView,
+      );
+    }
+
+    return scrollView;
+  }
+
+  Future<void> _onRefresh() async {
+    ZZBaseListController controller = widget.controller;
+    controller._refreshCompleter = Completer<void>();
+    controller.status.value = ZZLoadMoreStatus.notStart;
+    debugPrint("ZZBaseListPage retrieve data 4 @time: ${DateTime.now()}");
+    _retrieveData(false);
+    return controller._refreshCompleter!.future;
+  }
+
+  void _onLoadMore() {
+    ZZBaseListController controller = widget.controller;
+    if (controller._isLoadingMore) return;
+    if (controller.status.value == ZZLoadMoreStatus.noMoreData) return;
+    if (controller.status.value == ZZLoadMoreStatus.loading) return;
+    controller._isLoadingMore = true;
+    debugPrint("ZZBaseListPage retrieve data 5 @time: ${DateTime.now()}");
+    _retrieveData(true);
   }
 
   Widget _customScrollView() {
@@ -489,31 +537,67 @@ class ZZBaseListState<T> extends State<ZZBaseListPage>
     return CustomScrollView(
       reverse: controller.reverse,
       controller: controller.scrollController,
+      physics: const AlwaysScrollableScrollPhysics(),
       slivers: <Widget>[
         SliverList(
           delegate: SliverChildBuilderDelegate((context, index) {
-            ZZBaseBrickObject object = controller.dataSource[index];
-            if (object is ZZShimmerBrickObject) {
-              if (object.customWidget != null) {
-                return object.customWidget;
-              } else if (object.widget != null) {
-                if (controller.brickMargin != null ||
-                    controller.brickPadding != null) {
-                  return Container(
-                    margin: controller.brickMargin,
-                    padding: controller.padding,
-                    child: object.widget,
-                  );
-                } else {
-                  return object.widget;
+            if (index < controller.dataSource.length) {
+              ZZBaseBrickObject object = controller.dataSource[index];
+              if (object is ZZShimmerBrickObject) {
+                if (object.customWidget != null) {
+                  return object.customWidget;
+                } else if (object.widget != null) {
+                  if (controller.brickMargin != null ||
+                      controller.brickPadding != null) {
+                    return Container(
+                      margin: controller.brickMargin,
+                      padding: controller.padding,
+                      child: object.widget,
+                    );
+                  } else {
+                    return object.widget;
+                  }
                 }
               }
+              return object.widget;
             }
-            return object.widget;
-          }, childCount: controller.dataSource.length),
+            // Footer item
+            return _buildFooter();
+          }, childCount: controller.dataSource.length + 1),
         ),
       ],
     );
+  }
+
+  Widget _buildFooter() {
+    ZZBaseListController controller = widget.controller;
+    if (controller.status.value == ZZLoadMoreStatus.loading) {
+      return Padding(
+        padding: const EdgeInsets.all(16.0),
+        child: Center(
+          child: SizedBox(
+            width: 20,
+            height: 20,
+            child: CupertinoActivityIndicator(),
+          ),
+        ),
+      );
+    }
+    if (controller.status.value == ZZLoadMoreStatus.noMoreData) {
+      if (controller.disableFooterNoData == true) {
+        return const SizedBox.shrink();
+      }
+      return Padding(
+        padding: const EdgeInsets.all(16.0),
+        child: Center(
+          child: Text(
+            controller.footerNoDataText ?? "",
+            style: TextStyle(color: Colors.grey, fontSize: 13),
+          ),
+        ),
+      );
+    }
+    return const SizedBox(height: 16);
   }
 
   Widget _listView() {
